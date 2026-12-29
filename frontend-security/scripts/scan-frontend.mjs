@@ -309,15 +309,21 @@ function scanCodeContent(relPath, content, offsets, findings) {
   while ((m = redirectParamRe.exec(content)) !== null) {
     const after = content.slice(Math.max(0, m.index - 80), Math.min(content.length, m.index + 320));
     if (/(?:router\.(?:push|replace)|location\.(?:href|assign|replace)|window\.location|\bredirect\s*\()/.test(after)) {
-      const hasOriginCheck = /new\s+URL\s*\([\s\S]{0,180}?\.origin\s*[!=]==/.test(after);
-      if (!hasOriginCheck) {
+      const hasInlineOriginCheck = /new\s+URL\s*\([\s\S]{0,180}?\.origin\s*[!=]==/.test(after);
+      if (!hasInlineOriginCheck) {
+        let safeHint;
+        if (/(?:safe|sanitize|validate|allowlist)[A-Za-z0-9_]*(?:Redirect|Path|Return|Url)/i.test(after)) {
+          safeHint =
+            'Safe redirect validator helper detected — verify it enforces single leading "/" (rejecting "//" and "\\\\") and matching new URL(raw, origin).origin.';
+        }
         pushMatch(
           'HIGH',
           'OPEN_REDIRECT_SINK',
           'CWE-601',
           m.index,
           lineTextAt(m.index),
-          'Unvalidated redirect parameter allows "//evil.com" or external phishing redirects. Require leading single "/" (reject "//" and "\\\\") and verify new URL(raw, origin).origin === origin.'
+          'Unvalidated redirect parameter allows "//evil.com" or external phishing redirects. Require leading single "/" (reject "//" and "\\\\") and verify new URL(raw, origin).origin === origin.',
+          safeHint
         );
       }
     }
@@ -704,6 +710,11 @@ export function runSelfTest() {
       'export const Gate = ({ profile }) => (profile.role === "admin" ? <button>Refund</button> : null);\n',
       'utf8'
     );
+    fs.writeFileSync(
+      path.join(appDir, 'SafeRedirect.tsx'),
+      'export const Go = ({ router, searchParams }) => router.push(getSafeInternalRedirect(searchParams.get("returnTo"), location.origin));\n',
+      'utf8'
+    );
 
     fs.writeFileSync(
       path.join(tmpRoot, '.env.production'),
@@ -759,7 +770,13 @@ export function runSelfTest() {
     );
 
     assert.ok(byRule('UNVALIDATED_DYNAMIC_URL').length >= 1, 'Detect unvalidated href={...}');
-    assert.ok(byRule('OPEN_REDIRECT_SINK').length >= 1, 'Detect searchParams redirect');
+    assert.ok(byRule('OPEN_REDIRECT_SINK').length >= 2, 'Detect searchParams redirect');
+    assert.ok(
+      byRule('OPEN_REDIRECT_SINK').some(
+        (f) => f.file.endsWith('SafeRedirect.tsx') && f.safeContextHint && f.safeContextHint.includes('redirect validator')
+      ),
+      'Safe redirect helper wrapper must attach safeContextHint'
+    );
     assert.ok(byRule('TARGET_BLANK_NO_NOOPENER').length >= 1, 'Detect target=_blank without rel');
     assert.ok(byRule('IFRAME_SANDBOX_BYPASS').length >= 1, 'Detect allow-scripts + allow-same-origin');
     assert.ok(byRule('EXTERNAL_SCRIPT_NO_SRI').length >= 1, 'Detect CDN script without integrity');
@@ -835,7 +852,7 @@ export function runSelfTest() {
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
-  console.log('SELF-TEST PASSED (20 assertion groups verified)');
+  console.log('SELF-TEST PASSED (21 assertion groups verified)');
 }
 
 const isMain = (() => {
