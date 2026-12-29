@@ -6,8 +6,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
+
+export const HELP_TEXT =
+  'Usage:\n' +
+  '  node scan-frontend.mjs [targetDir] [--json] [--fail-on-findings] [--self-test]\n' +
+  '  deno run --allow-read scan-frontend.mjs [targetDir] [--json] [--fail-on-findings]\n' +
+  '  deno run --allow-read --allow-write --allow-env scan-frontend.mjs --self-test\n' +
+  '  bun scan-frontend.mjs [targetDir] [--json] [--fail-on-findings] [--self-test]';
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -116,9 +123,8 @@ function isPlaceholderSecretValue(val) {
 }
 
 function collectFiles(rootPath) {
-  const stat = fs.lstatSync(rootPath);
-  if (stat.isSymbolicLink()) return [];
-  if (stat.isFile()) return shouldScanFile(path.basename(rootPath)) ? [rootPath] : [];
+  const rootStat = fs.statSync(rootPath);
+  if (rootStat.isFile()) return shouldScanFile(path.basename(rootPath)) ? [rootPath] : [];
 
   const results = [];
   const stack = [rootPath];
@@ -143,17 +149,19 @@ function collectFiles(rootPath) {
   return results.sort();
 }
 
-function scanEnvContent(relPath, baseName, content, offsets, findings) {
+const LIVE_SECRET_VALUE_RE =
+  /^(?:sk_(?:live|test)_[A-Za-z0-9]{10,}|rk_(?:live|test)_[A-Za-z0-9]{10,}|sk-(?:proj|ant|live)-[A-Za-z0-9_-]{12,}|whsec_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^:\s'"]+:[^@\s'"]+@[^\s'"]+)/;
+
+const SAFE_HELPER_IDENT_RE =
+  /\b(?:getSafe\w*|isSafe\w*|safe[A-Z_]\w*|sanitize\w*|allowlist\w*|validate\w*|valid[A-Z_]\w*)\b/;
+
+function scanEnvContent(relPath, baseName, content, findings) {
   if (isEnvTemplateFile(baseName)) return;
 
   const lines = content.split(/\r?\n/);
-  let cursor = 0;
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineStart = cursor;
-    cursor += line.length + 1;
-
-    const trimmed = line.trim();
+    const lineNo = i + 1;
+    const trimmed = lines[i].trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx === -1) continue;
@@ -170,11 +178,8 @@ function scanEnvContent(relPath, baseName, content, offsets, findings) {
       /(?:SECRET|PRIVATE|SERVICE_ROLE|PASSWORD|PASSWD|WEBHOOK|ADMIN_KEY|DATABASE_URL|DB_URL|SIGNING)/i.test(key) &&
       !/PUBLISHABLE/i.test(key);
     const hasLiveCredentialValue =
-      /^(?:sk_(?:live|test)_[A-Za-z0-9]{10,}|rk_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,})/.test(
-        cleanVal
-      ) || cleanVal.includes('PRIVATE KEY-----');
+      LIVE_SECRET_VALUE_RE.test(cleanVal) || cleanVal.includes('PRIVATE KEY-----');
 
-    const lineNo = lineNumberAt(offsets, lineStart);
     if (isPublicPrefix && (hasSecretKeyName || hasLiveCredentialValue)) {
       findings.push({
         severity: 'HIGH',
@@ -236,13 +241,15 @@ function scanCodeContent(relPath, content, offsets, findings) {
   for (const re of xssPatterns) {
     let m;
     while ((m = re.exec(content)) !== null) {
-      const windowStart = Math.max(0, m.index - 120);
-      const windowEnd = Math.min(content.length, m.index + m[0].length + 120);
-      const ctx = content.slice(windowStart, windowEnd);
+      const openTagIdx = content.lastIndexOf('<', m.index);
+      const enclosingOpenTag =
+        openTagIdx !== -1 && m.index - openTagIdx <= 180
+          ? content.slice(openTagIdx, m.index)
+          : '';
       let safeHint;
-      if (/DOMPurify\.sanitize\s*\(|sanitizeHtml\s*\(/.test(ctx)) {
+      if (/DOMPurify\.sanitize\s*\(|sanitizeHtml\s*\(/.test(m[0])) {
         safeHint = 'DOMPurify/sanitizer detected nearby — verify strict HTML profile and safe URI allowlist.';
-      } else if (/application\/ld\+json/i.test(ctx) && /\\+u003c/i.test(ctx)) {
+      } else if (/^<script\b[^>]*application\/ld\+json/i.test(enclosingOpenTag) && /\\+u003c/i.test(m[0])) {
         safeHint = 'Escaped JSON-LD structured data detected — safe if static schema escapes "<" as "\\u003c".';
       }
       pushMatch(
@@ -284,12 +291,13 @@ function scanCodeContent(relPath, content, offsets, findings) {
     );
   }
 
-  const dynUrlRe = /<(?:a|iframe|area|form)\b[^>]*?\b(?:href|src|action)\s*=\s*\{([^}]+)\}/g;
+  const dynUrlRe =
+    /<(?:a|iframe|area|form)\b(?:[^>"'{]|"[^"]*"|'[^']*'|\{[^{}]*\})*?\b(?:href|src|action)\s*=\s*\{([^}]+)\}/g;
   while ((m = dynUrlRe.exec(content)) !== null) {
     const expr = m[1].trim();
     if (/^["'`](\/(?!\/)|https?:\/\/|mailto:|#)/.test(expr)) continue;
     let safeHint;
-    if (/safe|sanitize|allowlist|valid/i.test(expr)) {
+    if (SAFE_HELPER_IDENT_RE.test(expr)) {
       safeHint = 'URL helper name detected — verify it parses with new URL() and restricts protocol to http:/https: (or same-origin path).';
     }
     pushMatch(
@@ -309,10 +317,14 @@ function scanCodeContent(relPath, content, offsets, findings) {
   while ((m = redirectParamRe.exec(content)) !== null) {
     const after = content.slice(Math.max(0, m.index - 80), Math.min(content.length, m.index + 320));
     if (/(?:router\.(?:push|replace)|location\.(?:href|assign|replace)|window\.location|\bredirect\s*\()/.test(after)) {
-      const hasInlineOriginCheck = /new\s+URL\s*\([\s\S]{0,180}?\.origin\s*[!=]==/.test(after);
+      const lineWindow = content.slice(Math.max(0, m.index - 60), Math.min(content.length, m.index + 160));
+      const hasInlineOriginCheck = /new\s+URL\s*\([\s\S]{0,140}?\.origin\s*[!=]==/.test(lineWindow);
       if (!hasInlineOriginCheck) {
         let safeHint;
-        if (/(?:safe|sanitize|validate|allowlist)[A-Za-z0-9_]*(?:Redirect|Path|Return|Url)/i.test(after)) {
+        if (
+          SAFE_HELPER_IDENT_RE.test(lineWindow) &&
+          /(?:Redirect|Path|Return|Url)\b/i.test(lineWindow)
+        ) {
           safeHint =
             'Safe redirect validator helper detected — verify it enforces single leading "/" (rejecting "//" and "\\\\") and matching new URL(raw, origin).origin.';
         }
@@ -345,7 +357,7 @@ function scanCodeContent(relPath, content, offsets, findings) {
   }
 
   const hardcodedSecretRe =
-    /\b(?:sk_live_[A-Za-z0-9]{10,}|rk_live_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g;
+    /\b(?:sk_live_[A-Za-z0-9]{10,}|rk_live_[A-Za-z0-9]{10,}|sk-(?:proj|ant|live)-[A-Za-z0-9_-]{12,}|whsec_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^:\s'"]+:[^@\s'"]+@[^\s'"]+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g;
   while ((m = hardcodedSecretRe.exec(content)) !== null) {
     pushMatch(
       'HIGH',
@@ -374,7 +386,7 @@ function scanCodeContent(relPath, content, offsets, findings) {
   if (/^\s*['"]use client['"]/m.test(content)) {
     const rscPropRe =
       /\b(?:initialJwt|sessionJwt|accessToken|refreshToken|apiSecret|clientSecret|privateKey|passwordHash)\b/g;
-    if ((m = rscPropRe.exec(content)) !== null) {
+    while ((m = rscPropRe.exec(content)) !== null) {
       pushMatch(
         'HIGH',
         'CLIENT_PROP_SECRET_SERIALIZATION',
@@ -413,22 +425,43 @@ function scanCodeContent(relPath, content, offsets, findings) {
     );
   }
 
-  const msgListenerRe = /addEventListener\s*\(\s*["'`]message["'`]\s*,\s*([^)]+)\)/g;
-  while ((m = msgListenerRe.exec(content)) !== null) {
-    const windowAfter = content.slice(m.index, Math.min(content.length, m.index + 360));
-    const handlerRef = m[1].trim();
-    const fileHasOriginCheck =
-      /\.origin\s*(?:===|!==)/.test(windowAfter) ||
-      (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(handlerRef) &&
-        new RegExp(`\\b${handlerRef}\\b[\\s\\S]{0,360}?\\.origin\\b`).test(content));
-    if (!fileHasOriginCheck) {
+  const msgListenerOpenRe = /addEventListener\s*\(\s*["'`]message["'`]\s*,/g;
+  while ((m = msgListenerOpenRe.exec(content)) !== null) {
+    const openParenIdx = content.indexOf('(', m.index);
+    let depth = 0;
+    let closeParenIdx = Math.min(content.length, m.index + 600);
+    for (let k = openParenIdx; k < content.length && k < m.index + 1200; k++) {
+      const ch = content[k];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          closeParenIdx = k;
+          break;
+        }
+      }
+    }
+    const callBody = content.slice(m.index + m[0].length, closeParenIdx).trim();
+    const identMatch = callBody.match(/^([A-Za-z_$][A-Za-z0-9_$]*)/);
+    let hasOriginCheck = /\b[A-Za-z_$][A-Za-z0-9_$]*\.origin\b/.test(callBody);
+    if (!hasOriginCheck && identMatch && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(callBody.split(',')[0].trim())) {
+      const fnName = identMatch[1];
+      const defRe = new RegExp(
+        `(?:function\\s+${fnName}\\b|(?:const|let|var)\\s+${fnName}\\s*=)[\\s\\S]{0,600}`
+      );
+      const defMatch = content.match(defRe);
+      if (defMatch && /\b[A-Za-z_$][A-Za-z0-9_$]*\.origin\b/.test(defMatch[0])) {
+        hasOriginCheck = true;
+      }
+    }
+    if (!hasOriginCheck) {
       pushMatch(
         'HIGH',
         'POSTMESSAGE_NO_ORIGIN_CHECK',
         'CWE-345',
         m.index,
-        m[0],
-        'Message listener lacks strict event.origin allowlist validation. Verify event.origin === TRUSTED_ORIGIN and validate event.data shape.'
+        content.slice(m.index, Math.min(closeParenIdx + 1, m.index + 120)),
+        'Message listener lacks strict event.origin allowlist validation. Verify ALLOWED_ORIGINS.has(event.origin) (or event.origin === TRUSTED_ORIGIN) and validate event.data shape.'
       );
     }
   }
@@ -448,7 +481,7 @@ function scanCodeContent(relPath, content, offsets, findings) {
 
   // 9. Client-only trust boundary gates
   const clientGateRe =
-    /(?:\b(?:user|profile|account|session|member)\??\.role\s*===\s*['"](?:admin|superadmin|owner)['"]|\b(?:isAdmin|debugAdmin)\b|\bapplyZeroPrice\w*|\bpriceOverride\w*)/g;
+    /(?:\b(?:user|profile|account|session|member)\??\.role\s*(?:===|!==)\s*['"](?:admin|superadmin|owner)['"]|\b(?:isAdmin|debugAdmin)\b|\bapplyZeroPrice\w*|\bpriceOverride\w*)/g;
   while ((m = clientGateRe.exec(content)) !== null) {
     pushMatch(
       'MEDIUM',
@@ -517,17 +550,21 @@ function scanCodeContent(relPath, content, offsets, findings) {
     );
   }
 
-  const metaCspTrapRe =
-    /<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*frame-ancestors[^>]*>/gi;
-  while ((m = metaCspTrapRe.exec(content)) !== null) {
-    pushMatch(
-      'MEDIUM',
-      'META_CSP_FRAME_ANCESTORS_IGNORED',
-      'CWE-693',
-      m.index,
-      m[0],
-      'Browsers ignore frame-ancestors inside <meta> CSP tags. Deliver Content-Security-Policy (with frame-ancestors) via HTTP response headers.'
-    );
+  const metaTagRe = /<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  while ((m = metaTagRe.exec(content)) !== null) {
+    if (
+      /\bhttp-?equiv\s*=\s*["']Content-Security-Policy["']/i.test(m[0]) &&
+      /\bframe-ancestors\b/i.test(m[0])
+    ) {
+      pushMatch(
+        'MEDIUM',
+        'META_CSP_FRAME_ANCESTORS_IGNORED',
+        'CWE-693',
+        m.index,
+        m[0],
+        'Browsers ignore frame-ancestors inside <meta> CSP tags. Deliver Content-Security-Policy (with frame-ancestors) via HTTP response headers.'
+      );
+    }
   }
 }
 
@@ -543,7 +580,7 @@ export function scanDirectory(targetDir) {
   let combinedConfigText = '';
   let filesScanned = 0;
 
-  const baseDir = fs.lstatSync(resolvedRoot).isDirectory()
+  const baseDir = fs.statSync(resolvedRoot).isDirectory()
     ? resolvedRoot
     : path.dirname(resolvedRoot);
 
@@ -554,7 +591,9 @@ export function scanDirectory(targetDir) {
     } catch {
       continue;
     }
-    if (stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) continue;
+    if ((filePath !== resolvedRoot && stat.isSymbolicLink()) || stat.size > MAX_FILE_BYTES) {
+      continue;
+    }
 
     let buf;
     try {
@@ -576,7 +615,7 @@ export function scanDirectory(targetDir) {
     }
 
     if (isEnvFile(baseName)) {
-      scanEnvContent(relPath, baseName, content, offsets, findings);
+      scanEnvContent(relPath, baseName, content, findings);
     } else {
       scanCodeContent(relPath, content, offsets, findings);
     }
@@ -768,6 +807,13 @@ export function runSelfTest() {
       xssHits.some((f) => f.safeContextHint && f.safeContextHint.includes('JSON-LD')),
       'Escaped JSON-LD sink must carry safeContextHint'
     );
+    const bioXssHit = xssHits.find((f) => f.snippet.includes('user.bioHtml'));
+    assert.ok(bioXssHit, 'Must detect multi-line user.bioHtml XSS sink');
+    assert.equal(
+      bioXssHit.safeContextHint,
+      undefined,
+      'Adjacent JSON-LD or DOMPurify sinks must NOT bleed safeContextHint onto raw user.bioHtml sink'
+    );
 
     assert.ok(byRule('UNVALIDATED_DYNAMIC_URL').length >= 1, 'Detect unvalidated href={...}');
     assert.ok(byRule('OPEN_REDIRECT_SINK').length >= 2, 'Detect searchParams redirect');
@@ -849,28 +895,229 @@ export function runSelfTest() {
       () => scanDirectory(path.join(tmpRoot, 'does-not-exist')),
       /Target path does not exist/
     );
+
+    // Final review regression suite (11 assertions):
+    const revDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fe-sec-rev-'));
+    try {
+      // CRLF .env line-number accuracy + modern sk-proj- and postgres:// secrets
+      fs.writeFileSync(
+        path.join(revDir, '.env.staging'),
+        [
+          '# line 1 comment',
+          'NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_live_safeKey123',
+          '# line 3 comment',
+          'PUBLIC_APP_NAME=Acme',
+          'NEXT_PUBLIC_API_SECRET=sk_live_crlfLineFiveSecret12345',
+          'OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop',
+          'DATABASE_URL=postgres://appuser:SuperSecretPass99@db.example.com:5432/app',
+        ].join('\r\n'),
+        'utf8'
+      );
+
+      // JSX httpEquiv + reversed meta CSP, arrow prop before href={unsafeUrl},
+      // unsafeRedirect substring, postMessage false-neg & ALLOWED_ORIGINS.has false-pos,
+      // negated role !== 'admin', multiple RSC token props
+      fs.writeFileSync(
+        path.join(revDir, 'ReviewCases.tsx'),
+        [
+          "'use client';",
+          'export function ReviewCases({',
+          '  profile,',
+          '  initialJwt,',
+          '  clientSecret,',
+          '  router, searchParams, unsafeUrl,',
+          '}) {',
+          '  if (profile.role !== "admin") { console.info("restricted"); }',
+          '  window.addEventListener("message", (e) => { setState(e.data); });',
+          '  const check = (u) => new URL(u, location.origin).origin === location.origin;',
+          '  router.push(unsafeRedirect(searchParams.get("next")));',
+          '  return (',
+          '    <>',
+          '      <meta content="default-src \'self\'; frame-ancestors \'none\'" httpEquiv="Content-Security-Policy" />',
+          '      <a onClick={() => check("/ok")} href={unsafeUrl}>Link</a>',
+          '    </>',
+          '  );',
+          '}',
+        ].join('\n'),
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        path.join(revDir, 'SafePostMessage.ts'),
+        'window.addEventListener("message", (event) => { if (!ALLOWED_ORIGINS.has(event.origin)) return; apply(event.data); });\n',
+        'utf8'
+      );
+
+      // >2 MB file skip + child symlink loop handling
+      fs.writeFileSync(
+        path.join(revDir, 'huge-bundle.js'),
+        `${'const x = 1;\n'.repeat(180000)}eval(bad);\n`,
+        'utf8'
+      );
+      let symlinkCreated = false;
+      const rootLinkPath = path.join(os.tmpdir(), `fe-sec-rootlink-${process.pid}`);
+      try {
+        fs.symlinkSync(revDir, path.join(revDir, 'loop-link'), 'junction');
+        fs.rmSync(rootLinkPath, { recursive: true, force: true });
+        fs.symlinkSync(revDir, rootLinkPath, 'junction');
+        symlinkCreated = true;
+      } catch {
+        // Symlink/junction creation restricted by OS policy
+      }
+
+      const revReport = scanDirectory(revDir);
+      const revByRule = (id) => revReport.findings.filter((f) => f.ruleId === id);
+
+      const crlfHit = revByRule('PUBLIC_ENV_SECRET_EXPOSURE').find((f) =>
+        f.file.endsWith('.env.staging')
+      );
+      assert.ok(crlfHit, 'Must detect secret in CRLF .env.staging');
+      assert.equal(crlfHit.line, 5, 'CRLF .env line number must be exact (line 5)');
+
+      const committedSecrets = revByRule('COMMITTED_LIVE_SECRET').filter((f) =>
+        f.file.endsWith('.env.staging')
+      );
+      assert.equal(
+        committedSecrets.length,
+        2,
+        'Must detect sk-proj- and postgres:// credentials in .env.staging'
+      );
+
+      assert.equal(
+        revByRule('META_CSP_FRAME_ANCESTORS_IGNORED').length,
+        1,
+        'Must detect JSX httpEquiv and reversed attribute order on <meta> frame-ancestors'
+      );
+
+      const arrowHrefHit = revByRule('UNVALIDATED_DYNAMIC_URL').find((f) =>
+        f.file.endsWith('ReviewCases.tsx')
+      );
+      assert.ok(arrowHrefHit, 'Must detect href={unsafeUrl} even after JSX onClick={() => ...} prop');
+      assert.equal(
+        arrowHrefHit.safeContextHint,
+        undefined,
+        'unsafeUrl must NOT trigger safeContextHint substring match'
+      );
+
+      const unsafeRedirHit = revByRule('OPEN_REDIRECT_SINK').find((f) =>
+        f.file.endsWith('ReviewCases.tsx')
+      );
+      assert.ok(unsafeRedirHit, 'Must detect unsafeRedirect(searchParams.get("next"))');
+      assert.equal(
+        unsafeRedirHit.safeContextHint,
+        undefined,
+        'unsafeRedirect must NOT trigger safeContextHint substring match'
+      );
+
+      assert.equal(
+        revByRule('POSTMESSAGE_NO_ORIGIN_CHECK').filter((f) => f.file.endsWith('ReviewCases.tsx'))
+          .length,
+        1,
+        'Unrelated .origin === in neighboring function must NOT hide unverified message listener'
+      );
+      assert.equal(
+        revByRule('POSTMESSAGE_NO_ORIGIN_CHECK').filter((f) =>
+          f.file.endsWith('SafePostMessage.ts')
+        ).length,
+        0,
+        'ALLOWED_ORIGINS.has(event.origin) must be recognized as a valid origin check'
+      );
+
+      assert.equal(
+        revByRule('CLIENT_PROP_SECRET_SERIALIZATION').filter((f) =>
+          f.file.endsWith('ReviewCases.tsx')
+        ).length,
+        2,
+        'Must report every serialized secret prop on Separate lines or matches (initialJwt + clientSecret)'
+      );
+      assert.ok(
+        revByRule('CLIENT_TRUST_BOUNDARY_GATE').some((f) => f.file.endsWith('ReviewCases.tsx')),
+        'Must detect negated profile.role !== "admin" client trust boundary gate'
+      );
+
+      assert.ok(
+        !revReport.findings.some((f) => f.file.endsWith('huge-bundle.js')),
+        'Must skip files > 2 MB'
+      );
+
+      if (symlinkCreated) {
+        try {
+          const viaRootLink = scanDirectory(rootLinkPath);
+          assert.ok(
+            viaRootLink.summary.filesScanned >= 3,
+            'Scanning a symlinked root directory directly must still scan its files'
+          );
+        } finally {
+          fs.rmSync(rootLinkPath, { recursive: true, force: true });
+        }
+      }
+
+      // Windows drive-letter case entrypoint + help & docs contract checks
+      assert.equal(
+        isDirectExecution('file:///C:/Repo/scan-frontend.mjs', 'c:\\Repo\\scan-frontend.mjs', 'win32'),
+        true,
+        'Lowercase Windows drive letter in argv[1] must still match import.meta.url'
+      );
+      assert.ok(
+        HELP_TEXT.includes('--allow-read --allow-write --allow-env'),
+        'HELP_TEXT must document Deno flags required for --self-test'
+      );
+
+      const thisScriptDir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+      const repoRootDir = path.resolve(thisScriptDir, '..', '..');
+      const readmePath = path.join(repoRootDir, 'README.md');
+      if (fs.existsSync(readmePath)) {
+        const readmeText = fs.readFileSync(readmePath, 'utf8');
+        assert.ok(
+          readmeText.includes('--allow-read --allow-write --allow-env'),
+          'README.md must document Deno flags for --self-test'
+        );
+        const headersRef = fs.readFileSync(
+          path.join(repoRootDir, 'frontend-security', 'references', 'headers-and-frameworks.md'),
+          'utf8'
+        );
+        assert.ok(
+          headersRef.includes('requestHeaders') && headersRef.includes('strict-dynamic'),
+          'headers-and-frameworks.md must explain Next.js forwarded requestHeaders CSP and strict-dynamic host-allowlist caveat'
+        );
+        assert.ok(
+          !headersRef.includes("value: 'max-age=63072000; includeSubDomains; preload'"),
+          'headers-and-frameworks.md must not hardcode unconditional HSTS preload without subdomain check'
+        );
+      }
+    } finally {
+      fs.rmSync(revDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
-  console.log('SELF-TEST PASSED (21 assertion groups verified)');
+  console.log('SELF-TEST PASSED (32 assertion groups verified)');
 }
 
-const isMain = (() => {
-  if (!process.argv[1]) return false;
+export function isDirectExecution(metaUrl, argv1, platform = process.platform) {
+  if (!metaUrl || !argv1) return false;
   try {
-    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+    let selfPath = path.resolve(fileURLToPath(metaUrl));
+    let entryPath = path.resolve(argv1);
+    if (fs.existsSync(selfPath) && fs.existsSync(entryPath)) {
+      selfPath = fs.realpathSync(selfPath);
+      entryPath = fs.realpathSync(entryPath);
+    }
+    if (platform === 'win32') {
+      return selfPath.toLowerCase() === entryPath.toLowerCase();
+    }
+    return selfPath === entryPath;
   } catch {
     return false;
   }
-})();
+}
+
+const isMain = isDirectExecution(import.meta.url, process.argv[1]);
 
 if (isMain) {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) {
-    console.log(
-      'Usage: node scan-frontend.mjs [targetDir] [--json] [--fail-on-findings] [--self-test]\n' +
-        '       deno run --allow-read scan-frontend.mjs [targetDir] [--json]'
-    );
+    console.log(HELP_TEXT);
     process.exit(0);
   }
 

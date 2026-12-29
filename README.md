@@ -36,11 +36,12 @@ node frontend-security/scripts/scan-frontend.mjs ./path/to/web-project
 
 # Deno (>= 2)
 deno run --allow-read frontend-security/scripts/scan-frontend.mjs ./path/to/web-project
+deno run --allow-read --allow-write --allow-env frontend-security/scripts/scan-frontend.mjs --self-test
 
 # Bun
 bun frontend-security/scripts/scan-frontend.mjs ./path/to/web-project
 
-# Optional flags: --json (machine-readable output), --fail-on-findings (CI exit code 1), --self-test
+# Optional scan flags: --json (machine-readable output), --fail-on-findings (CI exit code 1)
 ```
 
 ## What It Liquidates (12 Front-End Threat Domains)

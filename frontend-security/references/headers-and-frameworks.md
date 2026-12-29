@@ -49,8 +49,9 @@ const nextConfig = {
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
           { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
           {
+            // Append "; includeSubDomains; preload" only after verifying every subdomain serves HTTPS
             key: 'Strict-Transport-Security',
-            value: 'max-age=63072000; includeSubDomains; preload',
+            value: 'max-age=31536000',
           },
         ],
       },
@@ -62,7 +63,7 @@ export default nextConfig;
 ```
 
 ### Per-Request Nonce Upgrade (`middleware.ts`)
-When full dynamic rendering is enabled, generate `const nonce = Buffer.from(crypto.randomUUID()).toString('base64')` per request in `middleware.ts`, replace `'unsafe-inline'` in `script-src` with `'nonce-${nonce}' 'strict-dynamic'`, and pass `x-nonce` on request headers so Next.js stamps hydration scripts automatically.
+When full dynamic rendering is enabled, generate `const nonce = Buffer.from(crypto.randomUUID()).toString('base64')` per request in `middleware.ts`, build the CSP header with `'nonce-${nonce}'`, and set **both** `Content-Security-Policy` and `x-nonce` on `requestHeaders` (`NextResponse.next({ request: { headers: requestHeaders } })`) plus `Content-Security-Policy` on the response—Next.js App Router extracts the nonce from the forwarded `Content-Security-Policy` request header to stamp framework hydration scripts. **Caveat on `'strict-dynamic'`:** adding `'strict-dynamic'` makes CSP3 browsers ignore host allowlists (such as `https://js.stripe.com`) for parser-inserted `<script>` tags unless those tags also carry `nonce={nonce}` via `next/script`.
 
 ---
 
@@ -83,7 +84,7 @@ When full dynamic rendering is enabled, generate `const nonce = Buffer.from(cryp
         { "key": "X-Frame-Options", "value": "DENY" },
         { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
         { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
-        { "key": "Strict-Transport-Security", "value": "max-age=63072000; includeSubDomains; preload" }
+        { "key": "Strict-Transport-Security", "value": "max-age=31536000" }
       ]
     }
   ]
@@ -98,8 +99,10 @@ When full dynamic rendering is enabled, generate `const nonce = Buffer.from(cryp
   X-Frame-Options: DENY
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+  Strict-Transport-Security: max-age=31536000
 ```
+
+> Append `; includeSubDomains; preload` to `Strict-Transport-Security` only after confirming every subdomain enforces HTTPS and you intend permanent browser HSTS preloading.
 
 Also ensure `vite.config.ts` does **not** set `build: { sourcemap: true }` or `'inline'` for public deployments.
 
@@ -142,7 +145,7 @@ export default defineNuxtConfig({
         'X-Frame-Options': 'DENY',
         'Referrer-Policy': 'strict-origin-when-cross-origin',
         'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-        'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+        'Strict-Transport-Security': 'max-age=31536000',
         'Content-Security-Policy':
           "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; upgrade-insecure-requests",
       },
