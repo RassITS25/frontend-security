@@ -1,4 +1,4 @@
-# frontend-security
+# frontend-security skill
 
 A reusable agent skill (with a zero-dependency portable static recon scanner) that hunts down, patches ("liquidates"), and reports website and front-end security vulnerabilities across React/Next.js, Vue/Nuxt, SvelteKit, Astro, Vite SPAs, and vanilla HTML/JS—without breaking legitimate public integrations or safe functional patterns.
 
@@ -24,7 +24,7 @@ Copy or symlink `frontend-security/` into your agent's skills directory:
 - **Cross-runtime (`Codex`, `Gemini CLI`, `Copilot CLI`):** `~/.agents/skills/frontend-security`
 - **Claude Code:** `~/.claude/skills/frontend-security`
 
-ooooooooor just say "install this skill ***link***"
+- Ooor just say "intsall and save this skill: ***link to this repo***"
 
 ## Quick Scanner Usage
 
