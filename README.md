@@ -24,7 +24,7 @@ Copy or symlink `frontend-security/` into your agent's skills directory:
 - **Cross-runtime (`Codex`, `Gemini CLI`, `Copilot CLI`):** `~/.agents/skills/frontend-security`
 - **Claude Code:** `~/.claude/skills/frontend-security`
 
-ooooooooor just say "install this skill *link*"
+ooooooooor just say "install this skill ***link***"
 
 ## Quick Scanner Usage
 
